@@ -83,6 +83,11 @@ providers:
 # Each named route is an ordered list of (provider, model) pairs.
 # The proxy tries the first entry; on a fallback-eligible error it moves
 # to the next, and so on.
+#
+# Routes whose names are also emitted by the generated dynamic layer
+# (agent-auto, coding-auto, agent-auto-pay, coding-auto-pay, coding-deepseek)
+# are replaced by that layer while it is active. Keep them here anyway: they
+# are the fallback used when the generated artifact is missing or invalid.
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # 

@@ -167,14 +167,27 @@ TINYLLM_DYNAMIC_CONFIG_BEARER_TOKEN_ENV=GITHUB_TOKEN
 TINYLLM_DYNAMIC_CONFIG_ZIP_MEMBER=output/tinyllm-router-config.yaml
 ```
 
+A public repository needs no token — point the URL straight at the committed
+artifact (this is what the sagitta deployment uses):
+
+```bash
+TINYLLM_DYNAMIC_CONFIG_PATH=/app/dynamic/tinyllm-router-config.yaml
+TINYLLM_DYNAMIC_CONFIG_URL=https://raw.githubusercontent.com/OWNER/free-ai-model-router/master/output/tinyllm-router-config.yaml
+TINYLLM_DYNAMIC_CONFIG_POLL_SECONDS=300
+```
+
 The dynamic file may only override `routing`, `timeouts`, `providers`, and
 `routes`. Local `server`, `auth`, and `admin` settings always come from
 `config.yaml`.
 
 Merge rules:
 
-- Static providers and routes win on name conflicts.
-- Dynamic providers and routes are added when their names do not already exist.
+- Generated routes are authoritative: a route name the dynamic file declares
+  (for example `agent-auto`) replaces the same-named route from `config.yaml`.
+- Base routes the dynamic file does not mention are kept as they are, so
+  `config.yaml` still serves traffic when the artifact is missing or invalid.
+- Static providers win on name conflicts; the local config owns credentials and
+  provider headers. Dynamic providers are added when their name is new.
 - Every dynamic provider/model step is also exposed as a raw single-model route
   named `provider/upstream_model`, for example
   `openrouter/poolside/laguna-s-2.1:free` or
@@ -189,9 +202,31 @@ Safety rules:
 
 - Dynamic config is validated before it is applied.
 - Invalid dynamic YAML is rejected and the previously active config keeps
-  serving traffic.
+  serving traffic. Repeated identical failures are logged once, not on every
+  poll.
+- A downloaded artifact is applied from memory even when it cannot be written to
+  `TINYLLM_DYNAMIC_CONFIG_PATH` (for example a bind mount the container user
+  cannot write). Only persistence across restarts is lost; routing still
+  refreshes. The first such failure is logged as
+  `dynamic_config persist failed (config applied in memory only)`.
+- The first refresh happens immediately at startup, not after one poll interval.
 - Inline secrets are rejected. The generated file must reference API keys by env
   var name only, for example `api_key_env: DEEPSEEK2API_API_KEY`.
+
+`GET /health/readiness` reports the active generated layer, so a stale artifact
+is visible without reading logs:
+
+```json
+{
+  "status": "ok",
+  "cooling_providers": [],
+  "dynamic_config": {
+    "applied": true,
+    "generated_at": "2026-10-11T11:23:39.606487+00:00",
+    "error": null
+  }
+}
+```
 
 ## Deployment
 
@@ -199,6 +234,20 @@ Safety rules:
 
 ```bash
 docker compose up -d
+```
+
+The container runs as `${TINYLLM_UID:-1000}:${TINYLLM_GID:-1000}` (see
+`docker-compose.yml`). Keep that uid equal to the owner of the checkout:
+otherwise the bind-mounted `./dynamic` directory is not writable and TinyLLM
+cannot persist the downloaded router config, logging
+`Permission denied: <path>/.tinyllm-router-config.yaml.tmp` on every poll. The
+image's default user is uid 1001, which is *not* the typical checkout owner.
+
+Check the result:
+
+```bash
+curl -s localhost:4100/health/readiness   # dynamic_config.generated_at must be today
+grep 'dynamic_config applied' tinyllm.log
 ```
 
 ### systemd (when using Docker)
