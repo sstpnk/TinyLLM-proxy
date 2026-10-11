@@ -570,7 +570,14 @@ def _record_error(
 
 
 def _is_response_empty(data) -> bool:
-    """Return True if the response carries no usable content."""
+    """Return True if the response carries no usable content.
+
+    Reasoning-only replies are not empty. Reasoning models (the free OpenRouter
+    pool in particular) may spend the whole ``max_tokens`` budget on their chain
+    of thought and return ``content: null`` with the text in a separate field —
+    ``reasoning`` for OpenRouter, ``reasoning_content`` for DeepSeek-style APIs,
+    or ``reasoning_details`` entries.
+    """
     if not isinstance(data, dict):
         return False
     choices = data.get("choices") or []
@@ -578,9 +585,28 @@ def _is_response_empty(data) -> bool:
         return True
     first = choices[0] if isinstance(choices[0], dict) else {}
     msg = first.get("message") or {}
+    if not isinstance(msg, dict):
+        return False
     content = (msg.get("content") or "").strip()
-    reasoning = (msg.get("reasoning_content") or "").strip()
-    return not content and not reasoning
+    return not content and not _message_reasoning(msg)
+
+
+def _message_reasoning(msg: dict) -> str:
+    """Return the reasoning text of a chat message, whichever field carries it."""
+    for key in ("reasoning_content", "reasoning"):
+        value = msg.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    details = msg.get("reasoning_details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            for key in ("text", "summary"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    return ""
 
 
 async def handle_admin_upstreams(request: web.Request) -> web.Response:
