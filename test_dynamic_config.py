@@ -43,6 +43,9 @@ routes:
   agent-auto:
     - provider: openrouter
       model: static-agent-model
+  local-only:
+    - provider: openrouter
+      model: local-only-model
 """
 
 
@@ -50,6 +53,7 @@ DYNAMIC_CONFIG = """
 metadata:
   schema_version: 1
   generated_by: free-ai-model-router
+  generated_at: "2026-10-11T11:23:39+00:00"
 providers:
   openrouter:
     type: openai-compatible
@@ -123,17 +127,57 @@ class DynamicConfigTests(unittest.TestCase):
         self.assertEqual(entry["model_name"], "deepseek-v4-flash")
         self.assertEqual(entry["upstream_model"], "deepseek-v4-flash")
 
-    def test_static_routes_and_providers_win_name_conflicts(self):
+    def test_dynamic_routes_override_same_named_base_routes(self):
         config = self.load_pair()
 
         self.assertEqual(
             [step.model for step in config.routes["agent-auto"].steps],
-            ["static-agent-model"],
+            ["poolside/laguna-s-2.1:free"],
         )
+        self.assertEqual(config.routes["agent-auto"].source, "dynamic")
+        self.assertEqual(config.routes["agent-auto"].route_type, "route")
+
+    def test_base_routes_missing_from_dynamic_layer_are_kept(self):
+        config = self.load_pair()
+
+        self.assertEqual(
+            [step.model for step in config.routes["local-only"].steps],
+            ["local-only-model"],
+        )
+        self.assertEqual(config.routes["local-only"].source, "static")
+
+    def test_static_providers_win_name_conflicts(self):
+        config = self.load_pair()
+
         self.assertEqual(
             config.providers["openrouter"].base_url,
             "https://static-openrouter.example/v1",
         )
+
+    def test_dynamic_generated_at_is_exposed(self):
+        config = self.load_pair()
+
+        self.assertEqual(
+            config.dynamic_config_generated_at,
+            "2026-10-11T11:23:39+00:00",
+        )
+
+    def test_dynamic_body_is_applied_without_a_file_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = self.write_config(tmp, "config.yaml", BASE_CONFIG)
+            dynamic_path = str(Path(tmp) / "dynamic" / "tinyllm-router-config.yaml")
+            with patch.dict(os.environ, TEST_ENV, clear=False):
+                config = load_config_with_dynamic(
+                    base_path,
+                    dynamic_path=dynamic_path,
+                    dynamic_data=DYNAMIC_CONFIG,
+                    strict_dynamic=True,
+                )
+
+        self.assertTrue(config.dynamic_config_applied)
+        self.assertEqual(config.dynamic_config_path, dynamic_path)
+        self.assertFalse(Path(dynamic_path).exists())
+        self.assertIn("coding-auto-generated", config.routes)
 
     def test_dynamic_config_keeps_static_server_auth_and_admin(self):
         config = self.load_pair()
@@ -227,6 +271,15 @@ class DynamicReloadTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(textwrap.dedent(content).strip() + "\n", encoding="utf-8")
         return str(path)
 
+    def build_app(self, config):
+        state = SimpleNamespace(config=config)
+        provider = SimpleNamespace(config=config)
+        return {
+            "config": config,
+            "state": state,
+            "provider": provider,
+        }
+
     async def test_refresh_replaces_app_state_and_provider_config(self):
         updated_dynamic = DYNAMIC_CONFIG.replace(
             "deepseek-v4-pro",
@@ -242,15 +295,7 @@ class DynamicReloadTests(unittest.IsolatedAsyncioTestCase):
                     dynamic_path=dynamic_path,
                     strict_dynamic=True,
                 )
-
-                state = SimpleNamespace(config=config)
-                provider = SimpleNamespace(config=config)
-                app = {
-                    "config": config,
-                    "state": state,
-                    "provider": provider,
-                }
-                previous = tinyllm_app._dynamic_config_signature(dynamic_path)
+                app = self.build_app(config)
                 Path(dynamic_path).write_text(
                     textwrap.dedent(updated_dynamic).strip() + "\n",
                     encoding="utf-8",
@@ -258,13 +303,143 @@ class DynamicReloadTests(unittest.IsolatedAsyncioTestCase):
 
                 new_signature = await tinyllm_app._refresh_dynamic_config_if_needed(
                     app,
-                    previous,
+                    None,
                 )
 
-        self.assertNotEqual(new_signature, previous)
-        self.assertIs(app["config"], state.config)
-        self.assertIs(app["config"], provider.config)
+        self.assertIsNotNone(new_signature)
+        self.assertIs(app["config"], app["state"].config)
+        self.assertIs(app["config"], app["provider"].config)
         self.assertIn("deepseek2api/deepseek-v4-reasoner", app["config"].routes)
+
+    async def test_downloaded_config_is_applied_when_disk_is_read_only(self):
+        body = (textwrap.dedent(DYNAMIC_CONFIG).strip() + "\n").encode()
+        env = dict(
+            TEST_ENV,
+            TINYLLM_DYNAMIC_CONFIG_URL="https://example.test/router.yaml",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = self.write_config(tmp, "config.yaml", BASE_CONFIG)
+            dynamic_path = str(Path(tmp) / "read-only" / "router.yaml")
+            with patch.dict(os.environ, env, clear=False):
+                config = load_config_with_dynamic(base_path, dynamic_path=dynamic_path)
+                self.assertFalse(config.dynamic_config_applied)
+
+                app = self.build_app(config)
+                with patch.object(
+                    tinyllm_app, "fetch_dynamic_config", return_value=body
+                ), patch.object(
+                    tinyllm_app,
+                    "persist_dynamic_config",
+                    side_effect=PermissionError(13, "Permission denied"),
+                ), self.assertLogs("tinyllm", level="WARNING") as captured:
+                    signature = await tinyllm_app._refresh_dynamic_config_if_needed(
+                        app,
+                        None,
+                    )
+
+        self.assertTrue(
+            any("persist failed" in line for line in captured.output),
+            captured.output,
+        )
+        self.assertIsNotNone(signature)
+        self.assertTrue(app["config"].dynamic_config_applied)
+        self.assertEqual(
+            app["config"].dynamic_config_generated_at,
+            "2026-10-11T11:23:39+00:00",
+        )
+        self.assertIn("coding-auto-generated", app["config"].routes)
+        self.assertFalse(Path(dynamic_path).exists())
+
+    async def test_repeated_refresh_of_same_body_is_skipped(self):
+        body = (textwrap.dedent(DYNAMIC_CONFIG).strip() + "\n").encode()
+        env = dict(
+            TEST_ENV,
+            TINYLLM_DYNAMIC_CONFIG_URL="https://example.test/router.yaml",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = self.write_config(tmp, "config.yaml", BASE_CONFIG)
+            dynamic_path = self.write_config(tmp, "dynamic.yaml", DYNAMIC_CONFIG)
+            with patch.dict(os.environ, env, clear=False):
+                config = load_config_with_dynamic(
+                    base_path,
+                    dynamic_path=dynamic_path,
+                    strict_dynamic=True,
+                )
+                app = self.build_app(config)
+                with patch.object(
+                    tinyllm_app, "fetch_dynamic_config", return_value=body
+                ), patch.object(
+                    tinyllm_app, "persist_dynamic_config", return_value=False
+                ) as persist:
+                    first = await tinyllm_app._refresh_dynamic_config_if_needed(
+                        app,
+                        None,
+                    )
+                    applied = app["config"]
+                    second = await tinyllm_app._refresh_dynamic_config_if_needed(
+                        app,
+                        first,
+                    )
+
+        self.assertEqual(first, second)
+        self.assertIs(app["config"], applied)
+        self.assertEqual(persist.call_count, 1)
+
+
+    async def test_persist_is_retried_after_a_failed_write(self):
+        body = (textwrap.dedent(DYNAMIC_CONFIG).strip() + "\n").encode()
+        env = dict(
+            TEST_ENV,
+            TINYLLM_DYNAMIC_CONFIG_URL="https://example.test/router.yaml",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = self.write_config(tmp, "config.yaml", BASE_CONFIG)
+            dynamic_path = self.write_config(tmp, "dynamic.yaml", DYNAMIC_CONFIG)
+            with patch.dict(os.environ, env, clear=False):
+                config = load_config_with_dynamic(
+                    base_path,
+                    dynamic_path=dynamic_path,
+                    strict_dynamic=True,
+                )
+                app = self.build_app(config)
+                with patch.object(
+                    tinyllm_app, "fetch_dynamic_config", return_value=body
+                ), patch.object(
+                    tinyllm_app,
+                    "persist_dynamic_config",
+                    side_effect=[PermissionError(13, "Permission denied"), False],
+                ) as persist, self.assertLogs("tinyllm", level="WARNING"):
+                    first = await tinyllm_app._refresh_dynamic_config_if_needed(
+                        app,
+                        None,
+                    )
+                    applied = app["config"]
+                    second = await tinyllm_app._refresh_dynamic_config_if_needed(
+                        app,
+                        first,
+                    )
+
+        self.assertEqual(first, second)
+        self.assertEqual(persist.call_count, 2)
+        self.assertIs(app["config"], applied)
+
+
+class RepeatLoggerTests(unittest.TestCase):
+    def test_repeat_logger_warns_once_per_distinct_message(self):
+        repeat = tinyllm_app._RepeatLogger("boom")
+
+        with self.assertLogs("tinyllm", level="DEBUG") as captured:
+            repeat.failure("first")
+            repeat.failure("first")
+            repeat.failure("second")
+            repeat.reset()
+            repeat.failure("first")
+
+        warnings = [line for line in captured.output if "WARNING" in line]
+        self.assertEqual(len(warnings), 3)
 
 
 if __name__ == "__main__":

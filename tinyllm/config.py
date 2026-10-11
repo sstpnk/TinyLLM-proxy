@@ -115,6 +115,9 @@ class AppConfig:
         self.dynamic_config_url: str | None = data.get("_dynamic_config_url")
         self.dynamic_config_applied: bool = bool(data.get("_dynamic_config_applied"))
         self.dynamic_config_error: str | None = data.get("_dynamic_config_error")
+        self.dynamic_config_generated_at: str | None = data.get(
+            "_dynamic_config_generated_at"
+        )
 
         # --- server ---
         server = data.get("server", {})
@@ -213,9 +216,17 @@ def load_config_with_dynamic(
     path: str = "config.yaml",
     *,
     dynamic_path: str | None = None,
+    dynamic_data: bytes | str | None = None,
     strict_dynamic: bool = False,
 ) -> AppConfig:
-    """Load base config and optionally merge a generated dynamic config."""
+    """Load base config and optionally merge a generated dynamic config.
+
+    ``dynamic_data`` carries an already fetched artifact (for example the body
+    of ``TINYLLM_DYNAMIC_CONFIG_URL``) and is used instead of reading
+    ``dynamic_path`` from disk.  That keeps downloading and applying separate:
+    a deployment whose bind mount is not writable can still serve the freshly
+    generated routing layer.
+    """
     path = Path(path)
     if not path.exists():
         raise ConfigError(f"Config file not found: {path}")
@@ -224,24 +235,37 @@ def load_config_with_dynamic(
     data["_dynamic_config_url"] = os.environ.get(_DYNAMIC_CONFIG_URL_ENV) or None
 
     dynamic_path = dynamic_path or os.environ.get(_DYNAMIC_CONFIG_ENV) or None
-    if not dynamic_path:
+    if not dynamic_path and dynamic_data is None:
         return AppConfig(data)
 
-    data["_dynamic_config_path"] = dynamic_path
-    dynamic_file = Path(dynamic_path)
-    if not dynamic_file.exists():
-        data["_dynamic_config_error"] = f"Dynamic config file not found: {dynamic_file}"
-        if strict_dynamic:
-            raise ConfigError(data["_dynamic_config_error"])
-        return AppConfig(data)
+    if dynamic_path:
+        data["_dynamic_config_path"] = dynamic_path
+
+    if dynamic_data is None:
+        dynamic_file = Path(dynamic_path)
+        if not dynamic_file.exists():
+            data["_dynamic_config_error"] = (
+                f"Dynamic config file not found: {dynamic_file}"
+            )
+            if strict_dynamic:
+                raise ConfigError(data["_dynamic_config_error"])
+            return AppConfig(data)
+        try:
+            dynamic_data = dynamic_file.read_bytes()
+        except OSError as exc:
+            data["_dynamic_config_error"] = f"Dynamic config unreadable: {exc}"
+            if strict_dynamic:
+                raise ConfigError(data["_dynamic_config_error"]) from exc
+            return AppConfig(data)
 
     try:
-        dynamic_data = _load_yaml_mapping(dynamic_file, "Dynamic config file")
-        merged = merge_dynamic_config(data, dynamic_data)
+        dynamic_mapping = _parse_yaml_mapping(dynamic_data, "Dynamic config")
+        merged = merge_dynamic_config(data, dynamic_mapping)
         merged["_base_config_path"] = str(path)
-        merged["_dynamic_config_path"] = str(dynamic_file)
+        merged["_dynamic_config_path"] = str(dynamic_path) if dynamic_path else None
         merged["_dynamic_config_url"] = data["_dynamic_config_url"]
         merged["_dynamic_config_applied"] = True
+        merged["_dynamic_config_generated_at"] = _dynamic_generated_at(dynamic_mapping)
         return AppConfig(merged)
     except ConfigError as exc:
         data["_dynamic_config_error"] = str(exc)
@@ -254,7 +278,15 @@ def merge_dynamic_config(
     base_data: dict[str, Any],
     dynamic_data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Return base config merged with a validated generated routing layer."""
+    """Return base config merged with a validated generated routing layer.
+
+    Routes declared by the generated layer are authoritative: they replace
+    same-named base routes and are appended when the name is new.  Base routes
+    the generated layer does not mention survive untouched, so a local
+    ``config.yaml`` still serves traffic when the artifact is missing or
+    invalid.  Providers stay static-first: the local base config owns
+    credentials and provider headers.
+    """
     _validate_dynamic_config(base_data, dynamic_data)
     merged = copy.deepcopy(base_data)
     route_metadata: dict[str, dict[str, Any]] = copy.deepcopy(
@@ -278,12 +310,11 @@ def merge_dynamic_config(
     for route_name, steps in dynamic_routes.items():
         if not steps:
             continue
-        if route_name not in merged_routes:
-            merged_routes[route_name] = steps
-            route_metadata[route_name] = {
-                "source": "dynamic",
-                "route_type": "route",
-            }
+        merged_routes[route_name] = steps
+        route_metadata[route_name] = {
+            "source": "dynamic",
+            "route_type": "route",
+        }
         for step in steps:
             raw_name = _raw_route_name(step["provider"], step["model"])
             if raw_name in merged_routes:
@@ -343,19 +374,28 @@ def _infer_route_metadata(
     }
 
 
-def download_dynamic_config(target_path: str) -> bool:
-    """Download a configured dynamic artifact and atomically replace target.
+def fetch_dynamic_config() -> bytes | None:
+    """Download the configured dynamic artifact and return its YAML body.
 
-    Returns True when the target file changed. The URL is read from
-    ``TINYLLM_DYNAMIC_CONFIG_URL``. Zip artifacts are supported; by default the
-    member ``output/tinyllm-router-config.yaml`` is extracted.
+    Returns ``None`` when ``TINYLLM_DYNAMIC_CONFIG_URL`` is not set.  ZIP
+    artifacts are supported; by default the member
+    ``output/tinyllm-router-config.yaml`` is extracted.  Network and archive
+    errors propagate to the caller so it can keep serving the active config.
     """
     url = os.environ.get(_DYNAMIC_CONFIG_URL_ENV)
     if not url:
-        return False
+        return None
+    return _extract_dynamic_yaml(_download_url(url))
+
+
+def persist_dynamic_config(target_path: str, body: bytes) -> bool:
+    """Atomically store *body* at *target_path* for the next restart.
+
+    Returns True when the file changed.  Persisting is a best-effort cache of
+    the downloaded artifact: the caller applies *body* in memory regardless of
+    whether the bind mount happens to be writable.
+    """
     target = Path(target_path)
-    body = _download_url(url)
-    body = _extract_dynamic_yaml(body)
     previous = target.read_bytes() if target.exists() else None
     if previous == body:
         return False
@@ -368,10 +408,27 @@ def download_dynamic_config(target_path: str) -> bool:
 
 def _load_yaml_mapping(path: Path, label: str) -> dict[str, Any]:
     with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        return _parse_yaml_mapping(f.read(), label)
+
+
+def _parse_yaml_mapping(body: str | bytes, label: str) -> dict[str, Any]:
+    if isinstance(body, bytes):
+        body = body.decode("utf-8")
+    try:
+        data = yaml.safe_load(body)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{label} is not valid YAML: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{label} is empty or not a valid YAML mapping")
     return data
+
+
+def _dynamic_generated_at(dynamic_data: dict[str, Any]) -> str | None:
+    metadata = dynamic_data.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return None
+    generated_at = metadata.get("generated_at")
+    return str(generated_at) if generated_at else None
 
 
 def _validate_dynamic_config(

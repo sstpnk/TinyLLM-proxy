@@ -353,23 +353,30 @@ async def handle_list_models(request: web.Request) -> web.Response:
 
 
 async def handle_health(request: web.Request) -> web.Response:
- """Liveness probe — always returns 200 when the service is alive."""
- return web.json_response({"status": "ok"})
+    """Liveness probe — always returns 200 when the service is alive."""
+    return web.json_response({"status": "ok"})
 
 
 async def handle_readiness(request: web.Request) -> web.Response:
- """Readiness probe — 200 if any upstream is healthy, 503 if all cooling down.
+    """Readiness probe — 200 if any upstream is healthy, 503 if all cooling down.
 
- Used by orchestrators to remove the pod from rotation while the
- process itself is still alive. Reads cooldown state from
- ``request.app['state']`` populated by ``app.create_app``.
- """
- state: AppState = request.app["state"]
- payload: dict[str, Any] = {
- "status": "ok",
- "cooling_providers": state.get_cooldown_summary(),
- }
- return web.json_response(payload, status=200)
+    Used by orchestrators to remove the pod from rotation while the process
+    itself is still alive. Reads cooldown state from ``request.app['state']``
+    populated by ``app.create_app``. Also reports the active generated routing
+    layer so a stale dynamic config is visible without opening the log.
+    """
+    state: AppState = request.app["state"]
+    config = state.config
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "cooling_providers": state.get_cooldown_summary(),
+        "dynamic_config": {
+            "applied": config.dynamic_config_applied,
+            "generated_at": config.dynamic_config_generated_at,
+            "error": config.dynamic_config_error,
+        },
+    }
+    return web.json_response(payload, status=200)
 
 
 # ---------------------------------------------------------------------------
