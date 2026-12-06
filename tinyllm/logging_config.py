@@ -11,7 +11,18 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from aiohttp.web_log import AccessLogger
+
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+
+
+class TinyLLMAccessLogger(AccessLogger):
+    """Keep liveness probes out of access logs without hiding API traffic."""
+
+    def log(self, request, response, time) -> None:
+        if request.path == "/health/liveliness":
+            return
+        super().log(request, response, time)
 
 
 def configure_logging(log_file: Path, level: str = "INFO") -> None:

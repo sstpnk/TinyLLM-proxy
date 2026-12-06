@@ -247,8 +247,12 @@ Check the result:
 
 ```bash
 curl -s localhost:4100/health/readiness   # dynamic_config.generated_at must be today
-grep 'dynamic_config applied' tinyllm.log
+grep 'dynamic_config applied' logs/tinyllm.log
 ```
+
+The Docker healthcheck runs every five minutes. Liveness probes are excluded
+from access logs; API requests and failures remain logged. Docker's JSON logs
+are capped at three 10 MiB files, and application logs rotate separately.
 
 ### systemd (when using Docker)
 

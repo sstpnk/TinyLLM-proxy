@@ -16,7 +16,7 @@ from aiohttp import web
 from . import __version__
 from .app import create_app
 from .config import ConfigError, load_config
-from .logging_config import configure_logging
+from .logging_config import TinyLLMAccessLogger, configure_logging
 
 _LOG = logging.getLogger("tinyllm")
 
@@ -92,6 +92,7 @@ def main(argv: list[str] | None = None) -> None:
             host=config.host,
             port=config.port,
             print=lambda *a: _LOG.info(a[0] if a else ""),
+            access_log_class=TinyLLMAccessLogger,
         )
     except KeyboardInterrupt:
         _LOG.info("Shutting down")

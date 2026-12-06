@@ -21,14 +21,21 @@ services:
       - "172.29.0.1:4100:4000"
     env_file:
       - .env
+    environment:
+      - TINYLLM_LOG_FILE=/app/logs/tinyllm.log
     volumes:
       # Mount config so it can be updated without rebuilding the image.
       - ./config.yaml:/app/config.yaml:ro
       - ./dynamic:/app/dynamic:rw
-      - ./tinyllm.log:/app/tinyllm.log:rw
+      - ./logs:/app/logs:rw
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import socket, urllib.request; s=socket.socket(); s.settimeout(8); s.connect(('127.0.0.1',4000)); s.close(); r=urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=8); assert r.status==200\" || exit 1"]
-      interval: 30s
+      interval: 5m
       timeout: 10s
       retries: 5
       start_period: 40s
